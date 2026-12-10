@@ -1,0 +1,6 @@
+mcp==1.30.0
+PyJWT[crypto]==2.15.0
+httpx==0.28.1
+websockets==17.4
+uvicorn==0.54.0
+PyYAML==6.0.3
