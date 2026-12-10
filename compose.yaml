@@ -1,0 +1,29 @@
+# app-broker, deployed by Komodo from this repo's main branch (stack "app-broker").
+# main only changes through a pull request Ben merges (branch ruleset), so every broker
+# change is his approval. Same container as the old TrueNAS custom app.
+#
+# Secrets stay outside git: broker.env and the secrets folder are mounted from the
+# app-broker dataset. broker.py reads broker.env at start with env_file's rules (an
+# env_file line would make Komodo Periphery read the file; a mount only needs the daemon).
+services:
+  app-broker:
+    image: python:3.12-slim
+    working_dir: /app
+    command: ["sh", "-c", "pip install --no-cache-dir -q -r requirements.txt && exec python -u broker.py"]
+    environment:
+      BROKER_ENV_FILE: /config/broker.env   # read by broker.py at start, like env_file
+    ports:
+      - "8765:8765"
+    restart: unless-stopped
+    volumes:
+      - ./:/app:ro
+      - /mnt/ssd_pool/apps_data/app-broker/broker.env:/config/broker.env:ro
+      - /mnt/ssd_pool/apps_data/app-broker/data:/data
+      - /mnt/ssd_pool/apps_data/app-broker/secrets:/secrets:ro
+      - /mnt/ssd_pool/apps_data/gatus/config:/gatus
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8765), 3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
