@@ -132,3 +132,25 @@ def test_load_env_file(tmp_path, monkeypatch):
     assert [os.environ[k] for k in "ABCDE"] == ["plain", "quoted value", "single", "value", "has#hash"]
     assert os.environ["ALREADY"] == "env"
     assert b.load_env_file(str(tmp_path / "missing.env")) == 0
+
+
+def test_komodo_waits_out_a_busy_stack(monkeypatch):
+    class R:
+        def __init__(self, code, body):
+            self.status_code, self.text, self._body = code, body, body
+
+        def json(self):
+            return {"ok": self._body}
+
+    answers = [R(500, '{"error":"Stack busy"}'), R(500, '{"error":"Stack busy"}'), R(200, "done")]
+    monkeypatch.setattr(b.httpx, "post", lambda *a, **k: answers.pop(0))
+    monkeypatch.setattr(b.time, "sleep", lambda s: None)
+    ko = b.Komodo(b.Config())
+    assert ko._call("write", "UpdateStack", {}) == {"ok": "done"}
+    answers[:] = [R(500, '{"error":"Stack busy"}')] * 3
+    ko.BUSY_WAIT = 0
+    with pytest.raises(RuntimeError, match="busy"):
+        ko._call("write", "UpdateStack", {})
+    answers[:] = [R(400, "bad request")]
+    with pytest.raises(RuntimeError, match="400"):
+        ko._call("write", "UpdateStack", {})

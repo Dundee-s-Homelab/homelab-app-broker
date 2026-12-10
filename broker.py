@@ -368,13 +368,24 @@ class Komodo:
         self.cfg = cfg
         self._ids: dict[str, str] = {}
 
+    BUSY_WAIT = 600     # seconds to wait out "busy" (a deploy of that stack is running)
+    BUSY_PAUSE = 15
+
     def _call(self, kind: str, typ: str, params: dict):
-        r = httpx.post(f"{self.cfg.komodo_url}/{kind}", timeout=30,
-                       headers={"X-Api-Key": self.cfg.komodo_key, "X-Api-Secret": self.cfg.komodo_secret},
-                       json={"type": typ, "params": params})
-        if r.status_code >= 400:
-            raise RuntimeError(f"Komodo {typ} failed ({r.status_code}): {r.text[:300]}")
-        return r.json()
+        deadline = time.time() + self.BUSY_WAIT
+        while True:
+            r = httpx.post(f"{self.cfg.komodo_url}/{kind}", timeout=30,
+                           headers={"X-Api-Key": self.cfg.komodo_key, "X-Api-Secret": self.cfg.komodo_secret},
+                           json={"type": typ, "params": params})
+            # Komodo refuses changes to a stack while it deploys ("Stack busy"): e.g. a sync
+            # right after a merge, while auto-deploy redeploys the same stack. Wait it out.
+            if r.status_code >= 400 and "busy" in r.text.lower() and time.time() < deadline:
+                log.info("Komodo %s: busy, retrying in %ss", typ, self.BUSY_PAUSE)
+                time.sleep(self.BUSY_PAUSE)
+                continue
+            if r.status_code >= 400:
+                raise RuntimeError(f"Komodo {typ} failed ({r.status_code}): {r.text[:300]}")
+            return r.json()
 
     @staticmethod
     def _id(obj: dict) -> str:
