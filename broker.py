@@ -57,6 +57,34 @@ REQUIRED = ["BROKER_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "GITHUB_AP
 NUMERIC = ["TELEGRAM_CHAT_ID", "GITHUB_APP_ID", "GITHUB_INSTALLATION_ID"]
 
 
+def load_env_file(path: str) -> int:
+    """Load broker.env the way docker compose's env_file does: NAME=value lines, # comments,
+    optional `export`, surrounding quotes removed, an unquoted value's " #" comment dropped.
+    Variables already set in the environment win. Returns how many were set."""
+    if not path or not os.path.isfile(path):
+        return 0
+    n = 0
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            name, eq, value = line.partition("=")
+            name, value = name.strip(), value.strip()
+            if not eq or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+                continue
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            elif " #" in value:
+                value = value.split(" #", 1)[0].rstrip()
+            if name not in os.environ:
+                os.environ[name] = value
+                n += 1
+    return n
+
+
 def check_settings() -> None:
     """Report every missing or malformed setting at once, before anything starts."""
     problems = [f"{n} is empty" for n in REQUIRED if not (os.environ.get(n) or "").strip()]
@@ -118,6 +146,18 @@ class Config:
     pass_cli: str = field(default_factory=lambda: _env("PASS_CLI", "/data/bin/pass-cli"))
     pass_session_dir: str = field(default_factory=lambda: _env("PASS_SESSION_DIR", "/data/pass-cli"))
     pass_vaults: str = field(default_factory=lambda: _env("PASS_VAULTS", "Homelab"))
+    # Stacks the broker doesn't manage but fills from Proton Pass (sync_secrets):
+    # "stack=repo:path/to/refs.env,other=repo2:refs.env". Only Ben edits this (broker.env).
+    linked_stacks: str = field(default_factory=lambda: _env("LINKED_STACKS", ""))
+
+    def linked(self) -> dict[str, tuple[str, str]]:
+        out: dict[str, tuple[str, str]] = {}
+        for part in self.linked_stacks.split(","):
+            stack, eq, target = part.strip().partition("=")
+            repo, colon, path = target.partition(":")
+            if stack and eq and repo and colon and path:
+                out[stack.strip()] = (repo.strip(), path.strip())
+        return out
 
 
 RESERVED = {
@@ -397,6 +437,11 @@ class Komodo:
                 return {"success": bool(u.get("success")), "failed_stages": logs}
             time.sleep(5)
         return {"success": False, "failed_stages": [f"Komodo did not finish within {timeout // 60} minutes"]}
+
+    def deploy_current(self, stack_id: str, timeout: int = 1200) -> None:
+        """Redeploy a stack the broker doesn't manage, as Komodo has it configured (no pin)."""
+        upd = self._call("execute", "DeployStack", {"stack": stack_id})
+        self._wait_update(upd, "deploy", timeout)
 
     def _wait_update(self, upd: dict, what: str, timeout: int = 600) -> None:
         uid = self._id(upd)
@@ -1476,7 +1521,7 @@ class Broker:
         if row["status"] == "active" and row["result"]:
             out.update(json.loads(row["result"]))
             out["grant_expires_at"] = _iso(row["expires"])
-        elif row["kind"] in ("deploy", "exposure", "delete") and row["result"]:
+        elif row["kind"] in ("deploy", "exposure", "delete", "sync") and row["result"]:
             out.update(json.loads(row["result"]))
         return out
 
@@ -1607,7 +1652,8 @@ class Broker:
 
     def _secrets_decision(self, rid: str, row, approved: bool, mid) -> None:
         p = json.loads(row["payload"])
-        app, dep = row["app"], self.store.get(p["deploy_request"])
+        app = row["app"]
+        dep = self.store.get(p.get("deploy_request") or p.get("sync_request") or "")
         waiting = dep is not None and dep["status"] == "waiting_approval"
         if not approved:
             self.store.update(rid, message="Ben denied this request")
@@ -1622,9 +1668,99 @@ class Broker:
                          "VALUES (?,?,?,?,?)", (app, name, ref, now, rid))
         self.store.update(rid, status="done")
         self.notify.tell(f"Approved: {app} may use {', '.join(sorted(p['refs']))}", mid)
-        if waiting and not self._deleting(app):
+        if waiting and dep["kind"] == "sync":
+            self.store.update(dep["id"], status="working", message=None)
+            self._run_async(self._sync, dep["id"], app)
+        elif waiting and not self._deleting(app):
             self.store.update(dep["id"], status="working", message=None)
             self._run_async(self._deploy, dep["id"], app)
+
+    # ---------------------------------------------------------- linked stacks
+    #
+    # A linked stack (LINKED_STACKS in broker.env) is deployed by Komodo on its own, not by
+    # the broker, but takes its secrets from Proton Pass the same way: a references file in
+    # its repo, Ben's approval for each new or changed reference, values written into the
+    # stack's environment as Komodo secret variables, then a redeploy. Already-approved
+    # references need no tap (re-syncing refreshes rotated values). No grant is needed:
+    # only Ben can link a stack, and nothing new is read without his approval.
+
+    def sync_secrets(self, stack: str) -> dict:
+        linked = self.cfg.linked()
+        if stack not in linked:
+            raise BrokerError(f"'{stack}' is not a linked stack (LINKED_STACKS in broker.env: "
+                              f"{', '.join(sorted(linked)) or 'none'})")
+        if not (self.vault and self.vault.enabled):
+            raise BrokerError("Proton Pass isn't set up on this broker")
+        for w in self.store.q("SELECT * FROM requests WHERE kind='sync' AND app=? "
+                              "AND status IN ('working', 'waiting_approval')", (stack,)):
+            if w["status"] == "working" or time.time() - w["created"] < SECRETS_APPROVAL_WAIT:
+                raise BrokerError(f"sync {w['id']} of '{stack}' is still {w['status']}; poll it")
+            self._cancel_waiting_deploy(w, "replaced by a newer sync after an hour without an answer")
+        rid = self.store.new_request("sync", stack, {})
+        self.store.update(rid, status="working")
+        self._run_async(self._sync, rid, stack)
+        return {"request_id": rid, "status": "working",
+                "next": "Reading the references, then filling the stack and redeploying it. "
+                        "Call get_request with this id every 30 seconds."}
+
+    def _sync(self, rid: str, stack: str) -> None:
+        repo, path = self.cfg.linked()[stack]
+        try:
+            stack_id = self.komodo.find_stack(stack)
+            if not stack_id:
+                raise RuntimeError(f"Komodo has no stack named '{stack}'")
+            sha, text = self.gh.read_file(repo, path)
+            refs, problems = parse_secret_refs(text, self.vault.vaults)
+            env = self.komodo.get_environment(stack_id)
+            new_env, env_problems, unused = plan_env(env, stack, sorted(refs))
+            problems += env_problems
+            if problems:
+                self.store.update(rid, status="refused",
+                                  result=json.dumps({"commit": sha, "problems": problems}),
+                                  message=f"{path} was refused; nothing changed")
+                return
+            approved = {r["name"]: r["ref"] for r in self.store.q(
+                "SELECT name, ref FROM secret_refs WHERE app=?", (stack,))}
+            new = {n: r for n, r in refs.items() if approved.get(n) != r}
+            if new:
+                try:
+                    self.vault.resolve(new)     # a typo is refused here, without asking Ben
+                except RuntimeError as e:
+                    self.store.update(rid, status="refused",
+                                      result=json.dumps({"commit": sha, "problems": [str(e)]}),
+                                      message="a reference can't be read from Proton Pass; nothing "
+                                              "changed and Ben wasn't asked")
+                    return
+                sreq = self.store.new_request("secrets", stack, {"sync_request": rid, "commit": sha,
+                                                                 "refs": new})
+                lines = "\n".join(f"- {n} <- {r}" + (f"  (was {approved[n]})" if n in approved else "")
+                                  for n, r in sorted(new.items()))
+                self.store.update(rid, status="waiting_approval",
+                                  result=json.dumps({"commit": sha, "secrets_request_id": sreq,
+                                                     "waiting_for": sorted(new)}),
+                                  message="waiting for Ben to approve new secret references; "
+                                          "the sync continues by itself once he does")
+                self._ask(sreq, f"Secrets for stack {stack} ({repo} {path}, commit {sha[:7]})\n\n"
+                                f"Put these Proton Pass values into the stack:\n{lines}\n\n"
+                                f"Approve only if {stack} should have them: the stack (and anyone "
+                                f"who can change its code) can read them. The agent never sees "
+                                f"the values.")
+                return
+            values = self.vault.resolve(refs) if refs else {}
+            for n, v in values.items():
+                self.komodo.set_secret_variable(komodo_var(stack, n), v,
+                                                f"app-broker: {refs[n]} for stack {stack}")
+            if new_env != env:
+                self.komodo.set_environment(stack_id, new_env)
+            for var in unused:
+                self.komodo.delete_variable(var)
+            self.komodo.deploy_current(stack_id)
+            self.store.update(rid, status="done",
+                              result=json.dumps({"commit": sha, "secrets": sorted(refs),
+                                                 "removed": unused}))
+        except Exception as e:
+            log.exception("sync %s failed", rid)
+            self.store.update(rid, status="failed", message=str(e)[:500])
 
     def _wait_http(self, port: int, timeout: int = 180) -> bool:
         deadline = time.time() + timeout
@@ -2118,6 +2254,16 @@ def build_mcp(broker: Broker):
         return guard(broker.delete_app, app, reason)
 
     @mcp.tool()
+    def sync_secrets(stack: str) -> dict:
+        """Fill a linked stack (one Komodo deploys on its own, e.g. docrag) from Proton Pass:
+        reads the references file named in LINKED_STACKS from its repo's main branch, asks Ben
+        in Telegram for each new or changed reference, writes the values into the stack's
+        environment as Komodo secret variables and redeploys it. You never see the values.
+        Returns a request_id; poll get_request: done, waiting_approval, refused, denied or
+        failed."""
+        return guard(broker.sync_secrets, stack)
+
+    @mcp.tool()
     def list_apps() -> list[dict]:
         """Apps created through the broker (the only ones you can request grants on)."""
         return broker.list_apps()
@@ -2185,6 +2331,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     # httpx logs every request URL at INFO, and Telegram's URLs contain the bot token.
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    load_env_file(os.environ.get("BROKER_ENV_FILE", ""))
     check_settings()
     cfg = Config()
     clients = {"github": GitHub(cfg), "komodo": Komodo(cfg), "truenas": TrueNAS(cfg), "telegram": Telegram(cfg)}
