@@ -457,3 +457,24 @@ def test_unreadable_new_reference_is_refused_before_asking(env):
     assert res["status"] == "refused" and "Ben wasn't asked" in res["message"]
     assert "Field does not exist" in res["problems"][0]
     assert env["tg"].asked == {} and env["ko"].deployed == []
+
+
+# ---- stuck deploys
+
+def test_restart_fails_deploys_that_were_running(env):
+    rid = env["store"].new_request("deploy", "demo", {})
+    env["store"].update(rid, status="working", decided=time.time())
+    with pytest.raises(b.BrokerError, match="already running"):
+        env["br"].deploy("demo")
+    env["br"].recover()
+    assert env["store"].get(rid)["status"] == "failed"
+    assert "restarted" in env["store"].get(rid)["message"]
+    assert deploy(env)["status"] == "deployed"
+
+
+def test_stuck_deploy_is_replaced_after_45_minutes(env):
+    rid = env["store"].new_request("deploy", "demo", {})
+    env["store"].update(rid, status="working", decided=time.time() - b.DEPLOY_STUCK_AFTER - 1)
+    assert deploy(env)["status"] == "deployed"
+    assert env["store"].get(rid)["status"] == "failed"
+    assert "stuck" in env["store"].get(rid)["message"]

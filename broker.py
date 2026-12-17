@@ -176,6 +176,7 @@ MEMORY_RE = re.compile(r"^(\d{1,5})([MG])$")
 MAX_GRANT_MIN = 60   # GitHub installation tokens last one hour
 MIN_GRANT_MIN = 5
 SECRETS_APPROVAL_WAIT = 3600   # a deploy waits this long for Ben before a new deploy may replace it
+DEPLOY_STUCK_AFTER = 2700      # a deploy "working" this long (Komodo's own limit is 20 min) is stuck
 
 
 class BrokerError(Exception):
@@ -1545,8 +1546,12 @@ class Broker:
                             "AND status='active' AND expires > ?", (app, time.time())):
             raise BrokerError(f"you need an active grant on '{app}' to deploy it")
         self._refuse_if_deleting(app)
-        if self.store.q("SELECT 1 FROM requests WHERE kind='deploy' AND app=? AND status='working'", (app,)):
-            raise BrokerError(f"a deploy of '{app}' is already running; poll its request first")
+        for w in self.store.q("SELECT * FROM requests WHERE kind='deploy' AND app=? AND status='working'", (app,)):
+            started = w["decided"] or w["created"]
+            if time.time() - started < DEPLOY_STUCK_AFTER:
+                raise BrokerError(f"a deploy of '{app}' is already running; poll its request first")
+            self.store.update(w["id"], status="failed",
+                              message=f"stuck for over {DEPLOY_STUCK_AFTER // 60} minutes; replaced by a newer deploy")
         for w in self.store.q("SELECT * FROM requests WHERE kind='deploy' AND app=? "
                               "AND status='waiting_approval'", (app,)):
             if time.time() - w["created"] < SECRETS_APPROVAL_WAIT:
@@ -1555,7 +1560,7 @@ class Broker:
                                   f"(request {sreq}); it continues by itself once he does")
             self._cancel_waiting_deploy(w, "replaced by a newer deploy after an hour without an answer")
         rid = self.store.new_request("deploy", app, {})
-        self.store.update(rid, status="working")
+        self.store.update(rid, status="working", decided=time.time())
         self._run_async(self._deploy, rid, app)
         return {"request_id": rid, "status": "working",
                 "next": "Checking compose.yaml, then deploying. Call get_request with this id every 30 seconds."}
@@ -1683,7 +1688,7 @@ class Broker:
             self.store.update(dep["id"], status="working", message=None)
             self._run_async(self._sync, dep["id"], app)
         elif waiting and not self._deleting(app):
-            self.store.update(dep["id"], status="working", message=None)
+            self.store.update(dep["id"], status="working", message=None, decided=time.time())
             self._run_async(self._deploy, dep["id"], app)
 
     # ---------------------------------------------------------- linked stacks
@@ -1958,11 +1963,16 @@ class Broker:
                          f"Repo kept at: {result['repo_kept_at'] or 'nothing'}", mid)
 
     def recover(self) -> None:
-        """After a restart, a deletion that was mid-run can't still be running: mark it failed
-        so delete_app can resume it."""
+        """After a restart, a deletion, deploy or secrets sync that was mid-run can't still be
+        running: mark it failed so it can be called again."""
         for r in self.store.q("SELECT id, app FROM requests WHERE kind='delete' AND status='working'"):
             self.store.update(r["id"], status="failed",
                               message="the broker restarted during the deletion; call delete_app again to resume")
+        # Deploys and secret syncs run in threads that a restart ends: they can't still be running.
+        for r in self.store.q("SELECT id, kind FROM requests WHERE kind IN ('deploy','sync') AND status='working'"):
+            again = "deploy" if r["kind"] == "deploy" else "sync_secrets"
+            self.store.update(r["id"], status="failed",
+                              message=f"the broker restarted while this was running; call {again} again")
 
     def _remove_gatus(self, app: str) -> None:
         if not self.cfg.gatus_dir:
