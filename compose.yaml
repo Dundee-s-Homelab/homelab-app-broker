@@ -12,6 +12,7 @@ services:
     command: ["sh", "-c", "pip install --no-cache-dir -q -r requirements.txt && exec python -u broker.py"]
     environment:
       BROKER_ENV_FILE: /config/broker.env   # read by broker.py at start, like env_file
+      TZ: America/Toronto                   # the broker's own log times
     ports:
       - "8765:8765"
     restart: unless-stopped

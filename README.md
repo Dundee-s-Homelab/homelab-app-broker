@@ -20,7 +20,17 @@ approves each step in Telegram. It's an MCP server on port 8765 (behind MetaMCP)
 ## Tools
 
 `propose_app`, `request_grant`, `get_request`, `deploy`, `release_grant`, `set_exposure`,
-`delete_app`, `list_apps`, and `sync_secrets` for linked stacks.
+`delete_app`, `list_apps`, `sync_secrets` for linked stacks, and the read-only
+`list_containers` and `container_logs`.
+
+**Container logs.** `container_logs` reads any container on the NAS through Komodo's API, so
+agents don't need Ben to run `docker logs`. It needs no grant and can't change anything. The
+broker has no Docker socket. Before lines are returned, the broker removes its own tokens,
+Komodo secret variables, secret-looking values from the container's environment, and common
+token shapes; if it can't look those up, it returns no logs. A secret that is in none of those
+places and has no known shape can still get through. Times are in `LOG_TIMEZONE`
+(`broker.env`, default `America/Toronto`). Turn the tools on per MetaMCP namespace: an agent
+that has them can read every container's logs, not only its own app's.
 
 **Linked stacks.** These are apps Komodo deploys on its own, such as docrag. They are listed
 in `LINKED_STACKS` in `broker.env`, as `stack=repo:path/to/refs.env`. `sync_secrets(stack)`
