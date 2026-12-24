@@ -71,6 +71,31 @@ def test_secrets_are_removed(lk):
     assert "getUpdates" in text and "/run/key.pem" not in text
 
 
+def test_secrets_in_nested_json_and_arguments_are_removed(lk):
+    settings = json.dumps({"command": "uvx", "args": "x --api-key inargs-1", "transportType": "STDIO",
+                           "env": json.dumps({"X_HOST": "10.0.0.1", "X_PASSWORD": "in env, 1"})})
+    twice = json.dumps(json.dumps({"db_password": "nested \\ pw", "user": "bob"}))
+    lines = ["Query parameters: " + settings, "retry with " + settings, "body " + twice,
+             "STDIO transport: command=npx, args=truenas-mcp --api-key 1-flagvalue --host 10.0.0.2",
+             'spawn ["srv","--token","listvalue","--port","80"]', "run --password=eqvalue -v",
+             "'secret': 'has space, and comma'",
+             "GET /stdio?command=uvx&env=%7B%22X_PASSWORD%22%3A%22urlvalue%22%7D&transportType=STDIO 200"]
+    lk.komodo.log["stdout"] = "\n".join("2026-12-18T14:00:00Z " + x for x in lines)
+    text = lk.container_logs("scanner")["log"]
+    for x in ("inargs-1", "in env, 1", "nested", "flagvalue", "listvalue", "eqvalue", "has space", "urlvalue"):
+        assert x not in text, x
+    for x in ("Query parameters: [redacted]", "--host 10.0.0.2", '"--port","80"', "10.0.0.1", "bob", " -v",
+              "&transportType=STDIO 200"):
+        assert x in text, x
+
+
+def test_ordinary_lines_are_kept(lk):
+    lines = ["Loaded 12 tokens", "token_type: bearer", "input tokens: 5120 output tokens: 88", "--token-file /run/t",
+             'password is required', '{"api_key": "", "model": "x"}', "Fetched 1 tools from unifi in 3.78ms"]
+    lk.komodo.log["stdout"] = "\n".join("2026-12-18T14:00:00Z " + x for x in lines)
+    assert [x.split(" ", 2)[2] for x in lk.container_logs("scanner")["log"].split("\n")] == lines
+
+
 def test_search_cannot_probe_a_secret(lk):
     lk.komodo.log["stdout"] = "2026-12-18T14:00:00Z using komodo-secret-1 now"
     assert lk.container_logs("scanner", contains="komodo-sec")["lines"] == 0

@@ -1036,7 +1036,17 @@ MIN_SECRET_LEN = 6         # shorter values would blank out ordinary words
 _SECRET_NAME_RE = re.compile(r"KEY|TOKEN|SECRET|PASS|PWD|CREDENTIAL|AUTH|PRIVATE|DSN", re.I)
 _PATH_NAME_RE = re.compile(r"_(FILE|PATH|DIR)$", re.I)
 _URL_PASSWORD_RE = re.compile(r"://[^/\s:@]*:([^/\s@]+)@")
+_SECRET_WORD = r"(?:password|passwd|passphrase|secret|api[_-]?key|token|credentials?)"
 _TOKEN_SHAPES = [
+    # MetaMCP prints a server's whole configuration, passwords included, when it's connected
+    # from the web page. Nothing on that line is worth the risk.
+    (re.compile(r"(Query parameters: ).+", re.S), rf"\1{REDACTED}"),
+    (re.compile(r"([?&](?:env|args|headers|bearerToken)=)[^&\s]+", re.I), rf"\1{REDACTED}"),   # the same, as a URL
+    # Quoted value of a secret-looking name, also in JSON inside JSON (\"PASSWORD\":\"...\").
+    (re.compile(rf"""({_SECRET_WORD}\\*["']?\s*[=:]\s*)(\\*["'])(?!\2).+?\2""", re.I), rf"\1\2{REDACTED}\2"),
+    # Command-line flags: --api-key VALUE, --token=VALUE, "--password","VALUE"
+    (re.compile(rf"""((?<![\w-])--?[\w-]*{_SECRET_WORD}(?:[\s=]|\\*["'],?\s*\\*["'])\s*\\*["']?)[^\s"'\\,\[-][^\s"'\\,]*""", re.I),
+     rf"\1{REDACTED}"),
     (re.compile(r"(://[^/\s:@]*:)[^/\s@]+(@)"), rf"\1{REDACTED}\2"),                       # user:pass@host
     (re.compile(r"(?<!\d)\d{6,}:[A-Za-z0-9_-]{30,}"), REDACTED),                           # Telegram bot
     (re.compile(r"\b(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA)[A-Za-z0-9_-]{12,}"), REDACTED),

@@ -27,7 +27,8 @@ approves each step in Telegram. It's an MCP server on port 8765 (behind MetaMCP)
 agents don't need Ben to run `docker logs`. It needs no grant and can't change anything. The
 broker has no Docker socket. Before lines are returned, the broker removes its own tokens,
 Komodo secret variables, secret-looking values from the container's environment, and common
-token shapes; if it can't look those up, it returns no logs. A secret that is in none of those
+token shapes, passwords in JSON or command arguments, and the server settings MetaMCP prints
+when you connect a server from its web page; if it can't look values up, it returns no logs. A secret that is in none of those
 places and has no known shape can still get through. Times are in `LOG_TIMEZONE`
 (`broker.env`, default `America/Toronto`). Turn the tools on per MetaMCP namespace: an agent
 that has them can read every container's logs, not only its own app's.
